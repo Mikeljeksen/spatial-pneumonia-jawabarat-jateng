@@ -1,0 +1,809 @@
+---
+title: "Analisis Data Spasial Kasus Pneumonia Balita di Jawa Barat dan Jawa Tengah Tahun 2023"
+subtitle: "KUIS 2, TUGAS 2, dan UAS Analisis Data Spasial SD-A1 - Kelompok 2"
+author: "SDA1 - Kelompok 2"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 9,
+  fig.height = 6,
+  dpi = 150
+)
+```
+
+# Pendahuluan
+
+Analisis ini membahas pola spasial kasus pneumonia balita tahun 2023 pada level kabupaten/kota di Jawa Barat dan Jawa Tengah. Pneumonia dipilih karena termasuk penyakit menular yang relevan untuk dianalisis bersama faktor iklim dan cuaca. Variabel iklim yang digunakan meliputi curah hujan, suhu udara, dan kelembapan.
+
+Tujuan analisis ini adalah mengidentifikasi pola spasial kasus dan insidensi pneumonia balita, melihat ada atau tidaknya autokorelasi spasial, memodelkan hubungan antara faktor iklim dan pneumonia, serta menentukan wilayah yang perlu diprioritaskan. Metode yang digunakan mencakup OLS, GWR, MGWR, Poisson, Negative Binomial, GWPR, GWNBR, dan GWLR.
+
+Respons utama dalam penelitian ini adalah jumlah kasus pneumonia balita tahun 2023. Karena jumlah kasus merupakan data cacah, model Poisson dan Negative Binomial digunakan sebagai model count. Selain itu, dataset juga memiliki insidensi per 1000 balita sehingga GWR dan MGWR tetap digunakan untuk membaca variasi hubungan lokal pada respons kontinu.
+
+# Package yang Digunakan
+
+```{r packages}
+library(readxl)
+library(MASS)
+library(dplyr)
+library(stringr)
+library(ggplot2)
+library(sf)
+library(sp)
+library(spdep)
+library(lmtest)
+library(car)
+library(AER)
+library(GWmodel)
+library(knitr)
+```
+
+# Input Data
+
+```{r input-data}
+path_data <- "SDA1 - Kelompok 2 - Dataset_1.xlsx"
+path_geojson <- "geoBoundaries-IDN-ADM2-all/geoBoundaries-IDN-ADM2_simplified.geojson"
+
+data_raw <- readxl::read_excel(path_data, sheet = "Data") %>%
+  dplyr::rename(Suhu_C = `Suhu (°C)`)
+
+peta_adm2 <- sf::st_read(path_geojson, quiet = TRUE)
+
+head(data_raw)
+head(peta_adm2)
+```
+
+# Pembersihan dan Penyesuaian Data
+
+```{r cleaning}
+data_clean <- data_raw %>%
+  dplyr::filter(stringr::str_to_upper(`Nama Kab/Kota`) != "TOTAL") %>%
+  dplyr::filter(!is.na(Provinsi)) %>%
+  dplyr::mutate(
+    `Kode Kab/Kota` = as.character(as.integer(`Kode Kab/Kota`)),
+    nama_join = `Nama Kab/Kota` %>%
+      stringr::str_to_upper() %>%
+      stringr::str_replace("^KABUPATEN\\s+", "") %>%
+      stringr::str_squish(),
+    kasus_pneumonia = `Kasus Pneumonia Balita 2023`,
+    populasi_balita = `Populasi Balita`,
+    insidensi_1000 = `Insidensi /1000 Balita`,
+    curah_hujan = `Curah Hujan (mm)`,
+    kelembapan = `Kelembapan (%)`
+  )
+
+peta_clean <- peta_adm2 %>%
+  dplyr::mutate(
+    nama_join = shapeName %>%
+      stringr::str_to_upper() %>%
+      stringr::str_replace("^KABUPATEN\\s+", "") %>%
+      stringr::str_squish()
+  )
+
+data_clean %>%
+  head()
+```
+
+Setelah baris total dihapus, data yang digunakan terdiri dari `r nrow(data_clean)` kabupaten/kota. Jumlah tersebut sesuai dengan cakupan data, yaitu `r sum(data_clean$Provinsi == "JAWA BARAT")` kabupaten/kota di Jawa Barat dan `r sum(data_clean$Provinsi == "JAWA TENGAH")` kabupaten/kota di Jawa Tengah.
+
+# Join Data dengan Peta
+
+```{r join-peta}
+cek_gagal_join <- data_clean %>%
+  dplyr::anti_join(peta_clean %>% sf::st_drop_geometry(), by = "nama_join")
+
+cek_gagal_join %>%
+  dplyr::select(Provinsi, `Nama Kab/Kota`, nama_join)
+
+peta_join <- peta_clean %>%
+  dplyr::left_join(data_clean, by = "nama_join") %>%
+  dplyr::filter(!is.na(`Nama Kab/Kota`))
+
+model_data <- peta_join %>%
+  sf::st_drop_geometry()
+
+nrow(data_clean)
+nrow(peta_join)
+
+peta_join %>%
+  sf::st_drop_geometry() %>%
+  dplyr::select(Provinsi, `Nama Kab/Kota`, kasus_pneumonia, populasi_balita, insidensi_1000) %>%
+  head()
+```
+
+Hasil join menunjukkan bahwa `r nrow(peta_join)` wilayah berhasil terhubung dengan peta. Tabel `cek_gagal_join` digunakan untuk memastikan apakah ada wilayah yang tidak berhasil digabungkan. Apabila tabel tersebut kosong, maka seluruh wilayah pada dataset sudah berhasil masuk ke objek spasial.
+
+# Exploratory Data Analysis
+
+## Statistik Deskriptif
+
+```{r eda-descriptive}
+ringkasan_data <- data_clean %>%
+  dplyr::summarise(
+    n_wilayah = dplyr::n(),
+    total_kasus = sum(kasus_pneumonia, na.rm = TRUE),
+    total_populasi_balita = sum(populasi_balita, na.rm = TRUE),
+    mean_kasus = mean(kasus_pneumonia, na.rm = TRUE),
+    median_kasus = median(kasus_pneumonia, na.rm = TRUE),
+    max_kasus = max(kasus_pneumonia, na.rm = TRUE),
+    mean_insidensi = mean(insidensi_1000, na.rm = TRUE),
+    median_insidensi = median(insidensi_1000, na.rm = TRUE),
+    max_insidensi = max(insidensi_1000, na.rm = TRUE),
+    mean_hujan = mean(curah_hujan, na.rm = TRUE),
+    mean_suhu = mean(Suhu_C, na.rm = TRUE),
+    mean_kelembapan = mean(kelembapan, na.rm = TRUE)
+  )
+
+ringkasan_data %>%
+  knitr::kable(digits = 3)
+```
+
+Total kasus pneumonia balita pada dataset adalah `r format(ringkasan_data$total_kasus, big.mark = ".")` kasus dari `r format(ringkasan_data$total_populasi_balita, big.mark = ".")` balita. Rata-rata insidensi pneumonia balita adalah `r round(ringkasan_data$mean_insidensi, 3)` kasus per 1000 balita, median `r round(ringkasan_data$median_insidensi, 3)`, dan nilai maksimum `r round(ringkasan_data$max_insidensi, 3)`. Selisih antara mean, median, dan maksimum menunjukkan bahwa distribusi insidensi tidak merata antarwilayah.
+
+## Distribusi Variabel
+
+```{r distribusi}
+ggplot(data_clean, aes(x = insidensi_1000)) +
+  geom_histogram(bins = 15, fill = "#2c7fb8", color = "white") +
+  theme_minimal() +
+  labs(
+    title = "Distribusi Insidensi Pneumonia Balita",
+    x = "Insidensi per 1000 Balita",
+    y = "Jumlah Kabupaten/Kota"
+  )
+
+ggplot(data_clean, aes(x = kasus_pneumonia)) +
+  geom_histogram(bins = 15, fill = "#f03b20", color = "white") +
+  theme_minimal() +
+  labs(
+    title = "Distribusi Jumlah Kasus Pneumonia Balita",
+    x = "Jumlah Kasus",
+    y = "Jumlah Kabupaten/Kota"
+  )
+```
+
+Jumlah kasus dan insidensi tidak dibaca dengan cara yang sama. Jumlah kasus menunjukkan beban absolut penyakit, sedangkan insidensi menunjukkan risiko relatif setelah memperhitungkan populasi balita. Oleh karena itu, jumlah kasus digunakan untuk model count dengan offset populasi balita, sementara insidensi digunakan untuk model OLS, GWR, dan MGWR.
+
+## Wilayah dengan Kasus dan Insidensi Tertinggi
+
+```{r top-wilayah}
+top_insidensi <- data_clean %>%
+  dplyr::arrange(dplyr::desc(insidensi_1000)) %>%
+  dplyr::select(Provinsi, `Nama Kab/Kota`, kasus_pneumonia, populasi_balita, insidensi_1000) %>%
+  head(10)
+
+top_kasus <- data_clean %>%
+  dplyr::arrange(dplyr::desc(kasus_pneumonia)) %>%
+  dplyr::select(Provinsi, `Nama Kab/Kota`, kasus_pneumonia, populasi_balita, insidensi_1000) %>%
+  head(10)
+
+top_insidensi %>%
+  knitr::kable(digits = 3)
+
+top_kasus %>%
+  knitr::kable(digits = 3)
+```
+
+Tabel wilayah tertinggi menunjukkan bahwa wilayah dengan kasus absolut terbesar tidak selalu sama dengan wilayah dengan insidensi tertinggi. Perbedaan ini penting karena wilayah dengan populasi balita besar dapat memiliki kasus besar, tetapi tingkat risikonya belum tentu paling tinggi.
+
+## Korelasi Antarvariabel
+
+```{r korelasi}
+data_korelasi <- data_clean %>%
+  dplyr::select(
+    kasus_pneumonia,
+    populasi_balita,
+    insidensi_1000,
+    curah_hujan,
+    Suhu_C,
+    kelembapan
+  )
+
+round(cor(data_korelasi, use = "complete.obs"), 3) %>%
+  knitr::kable()
+```
+
+Secara korelasi sederhana, hubungan antara variabel iklim dan insidensi pneumonia tidak terlalu kuat. Hal ini menunjukkan bahwa model global kemungkinan belum cukup untuk menjelaskan variasi pneumonia balita. Namun, korelasi global tidak menutup kemungkinan adanya hubungan lokal yang berbeda antarwilayah.
+
+# Peta Tematik
+
+## Peta Jumlah Kasus
+
+```{r peta-kasus}
+ggplot(peta_join) +
+  geom_sf(aes(fill = kasus_pneumonia), color = "grey70", linewidth = 0.1) +
+  scale_fill_gradient(low = "#fee8c8", high = "#e34a33") +
+  theme_minimal() +
+  labs(
+    title = "Peta Jumlah Kasus Pneumonia Balita 2023",
+    fill = "Kasus"
+  ) +
+  theme(axis.text = element_blank())
+```
+
+Peta jumlah kasus menunjukkan beban absolut penyakit. Wilayah dengan kasus besar penting untuk dibaca sebagai wilayah dengan kebutuhan layanan kesehatan yang lebih tinggi.
+
+## Peta Insidensi
+
+```{r peta-insidensi}
+ggplot(peta_join) +
+  geom_sf(aes(fill = insidensi_1000), color = "grey70", linewidth = 0.1) +
+  scale_fill_gradient(low = "#ffffcc", high = "#bd0026") +
+  theme_minimal() +
+  labs(
+    title = "Peta Insidensi Pneumonia Balita 2023",
+    fill = "Insidensi /1000"
+  ) +
+  theme(axis.text = element_blank())
+```
+
+Peta insidensi digunakan untuk membaca risiko relatif. Peta ini lebih tepat untuk membandingkan wilayah karena sudah memperhitungkan jumlah populasi balita.
+
+# Autokorelasi Spasial
+
+Autokorelasi spasial diuji untuk melihat apakah nilai insidensi dan jumlah kasus memiliki pola berdasarkan kedekatan lokasi. Bobot spasial dibentuk menggunakan centroid wilayah dengan metode K-Nearest Neighbors dan nilai `k = 5`.
+
+```{r bobot-spasial}
+peta_centroid <- sf::st_point_on_surface(peta_join)
+coords <- sf::st_coordinates(peta_centroid)
+
+knn_5 <- spdep::knearneigh(coords, k = 5)
+nb_knn_5 <- spdep::knn2nb(knn_5)
+lw_knn_5 <- spdep::nb2listw(nb_knn_5, style = "W", zero.policy = TRUE)
+
+lw_knn_5
+```
+
+## Moran's I Global
+
+```{r moran-global}
+moran_insidensi <- spdep::moran.test(
+  peta_join$insidensi_1000,
+  lw_knn_5,
+  zero.policy = TRUE
+)
+
+moran_kasus <- spdep::moran.test(
+  peta_join$kasus_pneumonia,
+  lw_knn_5,
+  zero.policy = TRUE
+)
+
+ringkasan_moran <- data.frame(
+  variabel = c("Insidensi per 1000 balita", "Jumlah kasus"),
+  moran_i = c(
+    unname(moran_insidensi$estimate[["Moran I statistic"]]),
+    unname(moran_kasus$estimate[["Moran I statistic"]])
+  ),
+  expected_i = c(
+    unname(moran_insidensi$estimate[["Expectation"]]),
+    unname(moran_kasus$estimate[["Expectation"]])
+  ),
+  p_value = c(moran_insidensi$p.value, moran_kasus$p.value)
+)
+
+ringkasan_moran %>%
+  knitr::kable(digits = 4)
+
+moran_insidensi
+moran_kasus
+```
+
+Nilai Moran's I insidensi sebesar `r round(ringkasan_moran$moran_i[1], 4)` dengan p-value `r round(ringkasan_moran$p_value[1], 4)`. Nilai ini menunjukkan adanya autokorelasi spasial positif pada insidensi pneumonia balita apabila p-value berada di bawah tingkat signifikansi yang digunakan. Artinya, wilayah dengan insidensi tinggi cenderung berdekatan dengan wilayah yang juga memiliki insidensi tinggi.
+
+## Local Moran's I
+
+```{r local-moran}
+local_moran <- spdep::localmoran(
+  peta_join$insidensi_1000,
+  lw_knn_5,
+  zero.policy = TRUE
+)
+
+lag_insidensi <- spdep::lag.listw(
+  lw_knn_5,
+  peta_join$insidensi_1000,
+  zero.policy = TRUE
+)
+
+mean_insidensi <- mean(peta_join$insidensi_1000, na.rm = TRUE)
+
+hasil_local_moran <- peta_join %>%
+  sf::st_drop_geometry() %>%
+  dplyr::select(nama_join, Provinsi, `Nama Kab/Kota`, insidensi_1000) %>%
+  dplyr::mutate(
+    lag_insidensi = lag_insidensi,
+    local_I = local_moran[, "Ii"],
+    p_value = local_moran[, "Pr(z != E(Ii))"],
+    kuadran = dplyr::case_when(
+      insidensi_1000 >= mean_insidensi & lag_insidensi >= mean_insidensi ~ "High-High",
+      insidensi_1000 < mean_insidensi & lag_insidensi < mean_insidensi ~ "Low-Low",
+      insidensi_1000 >= mean_insidensi & lag_insidensi < mean_insidensi ~ "High-Low",
+      TRUE ~ "Low-High"
+    ),
+    cluster_lisa = dplyr::case_when(
+      p_value <= 0.05 ~ kuadran,
+      TRUE ~ "Tidak signifikan"
+    )
+  )
+
+hasil_local_moran %>%
+  dplyr::arrange(p_value) %>%
+  head(10) %>%
+  knitr::kable(digits = 4)
+```
+
+Local Moran digunakan untuk melihat wilayah yang membentuk klaster lokal. Wilayah yang paling penting untuk diperhatikan adalah wilayah High-High yang signifikan, karena wilayah tersebut memiliki insidensi tinggi dan dikelilingi wilayah dengan nilai insidensi yang relatif tinggi.
+
+```{r peta-local-moran}
+peta_lisa <- peta_join %>%
+  dplyr::left_join(
+    hasil_local_moran %>%
+      dplyr::select(nama_join, cluster_lisa),
+    by = "nama_join"
+  )
+
+ggplot(peta_lisa) +
+  geom_sf(aes(fill = cluster_lisa), color = "grey70", linewidth = 0.1) +
+  theme_minimal() +
+  labs(
+    title = "Peta Klaster Local Moran's I",
+    fill = "Klaster"
+  ) +
+  theme(axis.text = element_blank())
+```
+
+# Model Global: OLS untuk Insidensi
+
+OLS digunakan sebagai model pembanding global. Model ini mengasumsikan bahwa pengaruh curah hujan, suhu, dan kelembapan terhadap insidensi pneumonia sama untuk seluruh wilayah.
+
+```{r ols}
+model_ols <- lm(
+  insidensi_1000 ~ curah_hujan + Suhu_C + kelembapan,
+  data = model_data
+)
+
+summary(model_ols)
+
+r2_ols <- summary(model_ols)$r.squared
+adj_r2_ols <- summary(model_ols)$adj.r.squared
+sse_ols <- sum(residuals(model_ols)^2)
+aic_ols <- AIC(model_ols)
+```
+
+Model OLS menghasilkan R-square sebesar `r round(r2_ols, 4)` dan adjusted R-square sebesar `r round(adj_r2_ols, 4)`. Nilai ini menunjukkan bahwa model global hanya menjelaskan sebagian kecil variasi insidensi pneumonia balita.
+
+## Uji Multikolinearitas
+
+```{r vif}
+hasil_vif <- car::vif(model_ols)
+hasil_vif
+```
+
+Nilai VIF maksimum adalah `r round(max(hasil_vif), 3)`. Karena nilai VIF masih di bawah 5, tidak terdapat indikasi multikolinearitas berat antarvariabel prediktor.
+
+## Uji Heteroskedastisitas
+
+```{r bp-test}
+bp_ols <- lmtest::bptest(model_ols)
+bp_ols
+```
+
+Uji Breusch-Pagan menghasilkan p-value `r round(bp_ols$p.value, 4)`. Jika p-value lebih besar dari 0,05, maka tidak terdapat bukti kuat adanya heteroskedastisitas pada model OLS.
+
+## Moran's I Residual OLS
+
+```{r moran-residual}
+res_ols <- residuals(model_ols)
+
+moran_residual_ols <- spdep::moran.test(
+  res_ols,
+  lw_knn_5,
+  zero.policy = TRUE
+)
+
+moran_residual_ols
+```
+
+Moran's I residual OLS sebesar `r round(unname(moran_residual_ols$estimate[["Moran I statistic"]]), 4)` dengan p-value `r round(moran_residual_ols$p.value, 4)`. Jika residual masih memiliki autokorelasi spasial, maka model OLS belum sepenuhnya menangkap struktur spasial pada data.
+
+# Geographically Weighted Regression
+
+GWR digunakan untuk memodelkan hubungan lokal antara faktor iklim dan insidensi pneumonia. Pada model ini, setiap wilayah memiliki koefisien lokal masing-masing.
+
+```{r gwr-prep}
+peta_sp <- as(peta_centroid, "Spatial")
+formula_gwr <- insidensi_1000 ~ curah_hujan + Suhu_C + kelembapan
+dMat <- GWmodel::gw.dist(dp.locat = sp::coordinates(peta_sp))
+```
+
+## Pemilihan Bandwidth
+
+```{r gwr-bandwidth}
+bw_gwr_bisquare <- GWmodel::bw.gwr(
+  formula = formula_gwr,
+  data = peta_sp,
+  approach = "CV",
+  kernel = "bisquare",
+  adaptive = TRUE,
+  dMat = dMat
+)
+
+bw_gwr_gaussian <- GWmodel::bw.gwr(
+  formula = formula_gwr,
+  data = peta_sp,
+  approach = "CV",
+  kernel = "gaussian",
+  adaptive = TRUE,
+  dMat = dMat
+)
+
+bw_gwr_bisquare
+bw_gwr_gaussian
+```
+
+Bandwidth adaptif digunakan karena jarak antarwilayah tidak seragam. Kernel bisquare digunakan sebagai model utama karena memberi bobot lebih besar kepada wilayah terdekat dan membatasi pengaruh wilayah yang lebih jauh.
+
+## Model GWR
+
+```{r gwr-model}
+model_gwr <- GWmodel::gwr.basic(
+  formula = formula_gwr,
+  data = peta_sp,
+  bw = bw_gwr_bisquare,
+  kernel = "bisquare",
+  adaptive = TRUE,
+  dMat = dMat,
+  F123.test = TRUE
+)
+
+model_gwr
+model_gwr$GW.diagnostic
+
+r2_gwr <- model_gwr$GW.diagnostic$gw.R2
+adj_r2_gwr <- model_gwr$GW.diagnostic$gwR2.adj
+sse_gwr <- model_gwr$GW.diagnostic$RSS.gw
+aicc_gwr <- model_gwr$GW.diagnostic$AICc
+```
+
+Model GWR menghasilkan R-square sebesar `r round(r2_gwr, 4)` dan RSS sebesar `r round(sse_gwr, 3)`. Nilai ini dibandingkan dengan OLS untuk melihat apakah model lokal memberi perbaikan. Jika R-square GWR lebih tinggi dan RSS lebih rendah daripada OLS, maka hubungan antara faktor iklim dan insidensi lebih tepat dibaca secara lokal.
+
+## Koefisien Lokal GWR
+
+```{r gwr-koefisien}
+hasil_gwr <- as.data.frame(model_gwr$SDF)
+
+hasil_gwr %>%
+  dplyr::select(curah_hujan, Suhu_C, kelembapan) %>%
+  summary()
+```
+
+Koefisien lokal menunjukkan bahwa arah dan besar pengaruh variabel iklim dapat berubah antarwilayah. Hal ini penting karena hubungan antara iklim dan pneumonia tidak selalu sama pada setiap kabupaten/kota.
+
+## Peta Koefisien Lokal
+
+```{r peta-koef-gwr}
+gwr_sdf <- as.data.frame(model_gwr$SDF)
+peta_gwr <- peta_join
+peta_gwr$koef_suhu <- gwr_sdf$Suhu_C
+
+ggplot(peta_gwr) +
+  geom_sf(aes(fill = koef_suhu), color = "grey70", linewidth = 0.1) +
+  scale_fill_gradient2(low = "#2166ac", mid = "white", high = "#b2182b", midpoint = 0) +
+  theme_minimal() +
+  labs(
+    title = "Peta Koefisien Lokal Suhu pada Model GWR",
+    fill = "Koef. Suhu"
+  ) +
+  theme(axis.text = element_blank())
+```
+
+Peta koefisien lokal suhu memperlihatkan wilayah yang memiliki hubungan positif atau negatif antara suhu dan insidensi pneumonia. Interpretasi koefisien tetap bersifat asosiatif, bukan kausal.
+
+# Mixed Geographically Weighted Regression
+
+MGWR digunakan untuk memisahkan variabel yang lebih tepat dibaca sebagai efek lokal dan variabel yang relatif lebih stabil secara global. Pada analisis ini, MGWR diperlakukan sebagai pengembangan dari GWR.
+
+```{r mgwr-model, eval=FALSE}
+model_mgwr <- GWmodel::gwr.mixed(
+  formula = formula_gwr,
+  data = peta_sp,
+  bw = bw_gwr_bisquare,
+  kernel = "bisquare",
+  adaptive = TRUE,
+  fixed.vars = c("curah_hujan", "kelembapan"),
+  diagnostic = TRUE
+)
+
+model_mgwr
+model_mgwr$local
+model_mgwr$global
+```
+
+Spesifikasi MGWR di atas menempatkan suhu sebagai efek lokal, sedangkan curah hujan dan kelembapan dicoba sebagai efek global. Pemilihan ini didasarkan pada tujuan MGWR, yaitu tidak memaksa seluruh variabel memiliki karakter hubungan yang sama di semua wilayah.
+
+# Model Count: Poisson dan Negative Binomial
+
+Karena jumlah kasus pneumonia merupakan data cacah, model count perlu digunakan. Model Poisson menjadi model dasar, sedangkan Negative Binomial digunakan apabila terjadi overdispersi.
+
+## Model Poisson Global
+
+```{r poisson-global}
+model_poisson <- glm(
+  kasus_pneumonia ~ curah_hujan + Suhu_C + kelembapan +
+    offset(log(populasi_balita)),
+  data = model_data,
+  family = poisson(link = "log")
+)
+
+summary(model_poisson)
+aic_poisson <- AIC(model_poisson)
+dispersion_poisson <- sum(residuals(model_poisson, type = "pearson")^2) / model_poisson$df.residual
+
+aic_poisson
+dispersion_poisson
+AER::dispersiontest(model_poisson)
+```
+
+Model Poisson menghasilkan AIC sebesar `r round(aic_poisson, 3)` dan dispersion sebesar `r round(dispersion_poisson, 3)`. Karena nilai dispersion jauh di atas 1, data mengalami overdispersi kuat sehingga model Poisson kurang sesuai sebagai model utama.
+
+## Model Negative Binomial Global
+
+```{r nb-global}
+model_nb <- MASS::glm.nb(
+  kasus_pneumonia ~ curah_hujan + Suhu_C + kelembapan +
+    offset(log(populasi_balita)),
+  data = model_data
+)
+
+summary(model_nb)
+
+aic_nb <- AIC(model_nb)
+theta_nb <- model_nb$theta
+alpha_nb <- 1 / theta_nb
+
+aic_nb
+theta_nb
+alpha_nb
+```
+
+Model Negative Binomial menghasilkan AIC sebesar `r round(aic_nb, 3)`, lebih rendah dibandingkan AIC Poisson. Nilai theta sebesar `r round(theta_nb, 3)` atau alpha sebesar `r round(alpha_nb, 3)` menunjukkan bahwa model Negative Binomial lebih sesuai untuk data yang overdispersed.
+
+# Geographically Weighted Poisson Regression
+
+GWPR digunakan ketika respons berupa data count dan koefisien diduga berubah antarwilayah. Model ini sesuai secara teori untuk jumlah kasus pneumonia, tetapi perlu dibaca bersama hasil uji overdispersi.
+
+```{r gwpr, eval=FALSE}
+bw_gwpr <- GWmodel::bw.ggwr(
+  formula = kasus_pneumonia ~ curah_hujan + Suhu_C + kelembapan +
+    offset(log(populasi_balita)),
+  data = peta_sp,
+  family = "poisson",
+  approach = "AICc",
+  kernel = "bisquare",
+  adaptive = TRUE,
+  dMat = dMat
+)
+
+model_gwpr <- GWmodel::ggwr.basic(
+  formula = kasus_pneumonia ~ curah_hujan + Suhu_C + kelembapan +
+    offset(log(populasi_balita)),
+  data = peta_sp,
+  bw = bw_gwpr,
+  family = "poisson",
+  kernel = "bisquare",
+  adaptive = TRUE,
+  dMat = dMat
+)
+
+model_gwpr
+model_gwpr$GW.diagnostic
+```
+
+Karena model Poisson global menunjukkan overdispersi kuat, GWPR digunakan sebagai pembanding dan bukan sebagai kandidat model final. Model count yang lebih tepat untuk kondisi ini adalah Negative Binomial dan GWNBR.
+
+# Geographically Weighted Negative Binomial Regression
+
+GWNBR digunakan ketika respons berupa count, terdapat overdispersi, dan hubungan antarvariabel diduga bervariasi secara spasial. Secara konsep, model ini paling sesuai dengan karakter utama dataset.
+
+```{r gwnbr, eval=FALSE}
+library(spgwr)
+
+coords_sp <- sp::coordinates(peta_sp)
+
+bw_gwnbr <- spgwr::ggwr.sel(
+  kasus_pneumonia ~ curah_hujan + Suhu_C + kelembapan +
+    offset(log(populasi_balita)),
+  data = peta_sp,
+  coords = coords_sp,
+  adapt = TRUE,
+  gweight = spgwr::gwr.bisquare,
+  family = MASS::negative.binomial(theta_nb)
+)
+
+model_gwnbr <- spgwr::ggwr(
+  kasus_pneumonia ~ curah_hujan + Suhu_C + kelembapan +
+    offset(log(populasi_balita)),
+  data = peta_sp,
+  coords = coords_sp,
+  adapt = bw_gwnbr,
+  gweight = spgwr::gwr.bisquare,
+  family = MASS::negative.binomial(theta_nb)
+)
+
+model_gwnbr
+```
+
+Berdasarkan karakter data, GWNBR menjadi model utama secara substantif karena menggabungkan tiga hal penting: respons count, overdispersi, dan heterogenitas spasial. Hasil Poisson dan Negative Binomial global digunakan sebagai dasar pemilihan model ini.
+
+# Geographically Weighted Logistic Regression
+
+GWLR digunakan sebagai analisis tambahan untuk membaca peluang suatu wilayah masuk kelompok insidensi tinggi. Respons dibuat biner berdasarkan median insidensi.
+
+```{r gwlr}
+model_data <- model_data %>%
+  dplyr::mutate(
+    insidensi_tinggi = ifelse(
+      insidensi_1000 >= median(insidensi_1000, na.rm = TRUE),
+      1,
+      0
+    )
+  )
+
+peta_sp@data$insidensi_tinggi <- ifelse(
+  peta_sp@data$insidensi_1000 >= median(peta_sp@data$insidensi_1000, na.rm = TRUE),
+  1,
+  0
+)
+
+model_logistik_global <- glm(
+  insidensi_tinggi ~ curah_hujan + Suhu_C + kelembapan,
+  data = peta_sp@data,
+  family = binomial(link = "logit")
+)
+
+summary(model_logistik_global)
+```
+
+GWLR tidak dijadikan model utama karena respons asli penelitian adalah jumlah kasus dan insidensi. Model ini tetap berguna sebagai pendukung untuk melihat klasifikasi wilayah berisiko tinggi.
+
+```{r gwlr-local, eval=FALSE}
+bw_gwlr <- GWmodel::bw.ggwr(
+  insidensi_tinggi ~ curah_hujan + Suhu_C + kelembapan,
+  data = peta_sp,
+  family = "binomial",
+  approach = "AICc",
+  kernel = "bisquare",
+  adaptive = TRUE,
+  dMat = dMat
+)
+
+model_gwlr <- GWmodel::ggwr.basic(
+  insidensi_tinggi ~ curah_hujan + Suhu_C + kelembapan,
+  data = peta_sp,
+  bw = bw_gwlr,
+  family = "binomial",
+  kernel = "bisquare",
+  adaptive = TRUE,
+  dMat = dMat
+)
+
+model_gwlr
+```
+
+# Perbandingan Model
+
+```{r perbandingan-model}
+perbandingan_model <- data.frame(
+  Model = c(
+    "OLS",
+    "GWR",
+    "Poisson",
+    "Negative Binomial",
+    "GWPR",
+    "GWNBR",
+    "GWLR"
+  ),
+  Respons = c(
+    "Insidensi",
+    "Insidensi",
+    "Jumlah kasus",
+    "Jumlah kasus",
+    "Jumlah kasus",
+    "Jumlah kasus",
+    "Biner tinggi/rendah"
+  ),
+  Hasil_Utama = c(
+    paste0("R-square = ", round(r2_ols, 3)),
+    paste0("R-square = ", round(r2_gwr, 3)),
+    paste0("AIC = ", round(aic_poisson, 3), "; dispersion = ", round(dispersion_poisson, 3)),
+    paste0("AIC = ", round(aic_nb, 3), "; alpha = ", round(alpha_nb, 3)),
+    "Model Poisson lokal; pembanding karena overdispersi",
+    "Model count lokal untuk data overdispersed",
+    "Analisis tambahan untuk klasifikasi risiko"
+  ),
+  Kesimpulan = c(
+    "Model global pembanding",
+    "Membaca heterogenitas lokal",
+    "Kurang sesuai karena overdispersi",
+    "Lebih sesuai daripada Poisson global",
+    "Tidak dijadikan model final",
+    "Paling sesuai secara substantif",
+    "Pendukung interpretasi risiko"
+  )
+)
+
+perbandingan_model %>%
+  knitr::kable()
+```
+
+Perbandingan model menunjukkan bahwa OLS berguna sebagai pembanding, GWR berguna untuk membaca heterogenitas lokal pada insidensi, dan Negative Binomial lebih sesuai daripada Poisson untuk jumlah kasus karena data mengalami overdispersi. Dengan mempertimbangkan karakter respons count dan adanya pola spasial, GWNBR menjadi model utama secara substantif.
+
+# Wilayah Prioritas
+
+```{r wilayah-prioritas}
+wilayah_prioritas <- model_data %>%
+  dplyr::left_join(
+    hasil_local_moran %>%
+      dplyr::select(nama_join, cluster_lisa),
+    by = "nama_join"
+  ) %>%
+  dplyr::mutate(
+    rank_kasus = dplyr::min_rank(dplyr::desc(kasus_pneumonia)),
+    rank_insidensi = dplyr::min_rank(dplyr::desc(insidensi_1000)),
+    skor_prioritas = rank_kasus + rank_insidensi
+  ) %>%
+  dplyr::arrange(skor_prioritas) %>%
+  dplyr::select(
+    Provinsi,
+    `Nama Kab/Kota`,
+    kasus_pneumonia,
+    populasi_balita,
+    insidensi_1000,
+    cluster_lisa,
+    skor_prioritas
+  ) %>%
+  head(10)
+
+wilayah_prioritas %>%
+  knitr::kable(digits = 3)
+```
+
+Wilayah prioritas ditentukan dari kombinasi jumlah kasus, insidensi, dan status klaster Local Moran. Pendekatan ini lebih seimbang karena tidak hanya melihat kasus absolut, tetapi juga risiko relatif dan kedekatan spasial antarwilayah.
+
+# Pembahasan
+
+Hasil analisis menunjukkan bahwa pneumonia balita di Jawa Barat dan Jawa Tengah tidak sepenuhnya tersebar acak. Moran's I pada insidensi memberikan indikasi adanya autokorelasi spasial positif. Hal ini berarti wilayah dengan insidensi tinggi cenderung berada dekat dengan wilayah yang juga memiliki insidensi tinggi.
+
+Model OLS menunjukkan bahwa hubungan global antara curah hujan, suhu, kelembapan, dan insidensi masih lemah. Namun, GWR digunakan untuk membaca kemungkinan bahwa hubungan tersebut berbeda antarwilayah. Jika hasil GWR lebih baik daripada OLS, maka hal ini mendukung adanya heterogenitas spasial.
+
+Untuk jumlah kasus, model Poisson tidak cocok karena dispersion jauh di atas 1. Negative Binomial memberikan AIC yang lebih rendah, sehingga lebih sesuai untuk data yang mengalami overdispersi. Atas dasar tersebut, GWNBR menjadi model yang paling kuat secara konsep karena dapat menangani data count, overdispersi, dan variasi spasial secara bersamaan.
+
+# Keterbatasan
+
+Dataset ini sudah layak digunakan untuk tugas analisis data spasial, tetapi masih memiliki beberapa keterbatasan. Variabel prediktor yang digunakan hanya faktor iklim, padahal pneumonia juga dapat dipengaruhi oleh kepadatan penduduk, kemiskinan, kualitas udara, sanitasi, cakupan imunisasi, dan akses fasilitas kesehatan. Selain itu, data iklim yang digunakan bersifat tahunan, sedangkan pneumonia dapat memiliki pola musiman. Jumlah observasi juga hanya `r nrow(model_data)` wilayah, sehingga model lokal perlu diinterpretasikan secara hati-hati.
+
+# Kesimpulan
+
+Berdasarkan analisis yang dilakukan, dapat disimpulkan bahwa:
+
+1. Dataset terdiri dari `r nrow(model_data)` kabupaten/kota di Jawa Barat dan Jawa Tengah dengan total `r format(ringkasan_data$total_kasus, big.mark = ".")` kasus pneumonia balita.
+2. Rata-rata insidensi pneumonia balita adalah `r round(ringkasan_data$mean_insidensi, 3)` kasus per 1000 balita.
+3. Moran's I menunjukkan adanya indikasi pola spasial pada insidensi pneumonia balita.
+4. Model OLS memiliki kemampuan penjelasan yang rendah, sehingga model lokal seperti GWR diperlukan untuk membaca variasi hubungan antarwilayah.
+5. Data jumlah kasus mengalami overdispersi, sehingga Negative Binomial lebih sesuai dibandingkan Poisson.
+6. GWNBR menjadi model utama secara substantif karena paling sesuai dengan karakter data count yang overdispersed dan memiliki pola spasial.
+7. GWLR digunakan sebagai analisis tambahan untuk membaca peluang suatu wilayah masuk kategori insidensi tinggi.
+8. Wilayah prioritas sebaiknya ditentukan dari gabungan jumlah kasus, insidensi, dan pola klaster spasial.
+
+# Rekomendasi
+
+Pemerintah daerah dapat memprioritaskan wilayah dengan jumlah kasus tinggi, insidensi tinggi, dan klaster High-High pada Local Moran. Intervensi sebaiknya tidak hanya dilakukan pada satu kabupaten/kota, tetapi juga mempertimbangkan wilayah sekitar karena hasil analisis menunjukkan adanya pola spasial. Untuk pengembangan artikel ilmiah, analisis dapat diperkuat dengan menambahkan variabel sosial ekonomi, kualitas udara, sanitasi, cakupan imunisasi, dan akses fasilitas kesehatan.
